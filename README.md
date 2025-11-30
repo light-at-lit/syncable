@@ -50,6 +50,9 @@ Check out [the example database](test/utils/test_database.dart) for a complete c
 
 ### Set up the backend 🛠️
 
+> 📢 **Important:** The syncable package uses **Supabase Realtime Broadcast** for multi-device sync.
+> See [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md) if you're upgrading from Postgres Changes.
+
 1. **Enable real-time:**
    The `SyncManager` must be able to establish a real-time connection to the backend to listen for changes.
 
@@ -77,7 +80,7 @@ Check out [the example database](test/utils/test_database.dart) for a complete c
    ```
 
 3. **Create a table to sync to:**
-   Make sure to enable real-time and the conflict resolution function for your table.
+   Make sure to enable the conflict resolution function for your table and add a composite unique constraint.
 
    ```sql
    create table
@@ -87,18 +90,71 @@ Check out [the example database](test/utils/test_database.dart) for a complete c
        updated_at timestamptz not null,
        deleted boolean not null,
        name text not null,
-       primary key (id, user_id)
+       primary key (id),
+       unique (id, user_id)  -- Required for upserts
    );
 
    create trigger handle_conflicts
    before update on items
    for each row
    execute function discard_older_updates();
-
-   alter publication supabase_realtime add table items;
    ```
 
-4. **(Optional) Enable Row-level security (RLS):**
+4. **Create a broadcast trigger:**
+   For real-time sync to work across devices, create a trigger that broadcasts changes.
+
+   ```sql
+   create or replace function broadcast_items_changes()
+   returns trigger
+   security definer set search_path = ''
+   as $$
+   begin
+     perform realtime.send(
+       jsonb_build_object(
+         'id', coalesce(new.id, old.id),
+         'user_id', coalesce(new.user_id, old.user_id),
+         'updated_at', new.updated_at,
+         'deleted', new.deleted,
+         'name', new.name
+       ),
+       tg_op || ':items',  -- Event: INSERT:items, UPDATE:items, DELETE:items
+       'sync:' || coalesce(new.user_id, old.user_id)::text,  -- Channel per user
+       true  -- Private channel
+     );
+     return null;
+   end;
+   $$ language plpgsql;
+
+   create trigger broadcast_items_trigger
+     after insert or update or delete on public.items
+     for each row
+     execute function broadcast_items_changes();
+   ```
+
+5. **Set up RLS policies for Realtime:**
+   Allow authenticated users to receive broadcasts on their sync channel.
+
+   ```sql
+   alter table realtime.messages enable row level security;
+
+   create policy "Users can receive their own sync broadcasts"
+   on realtime.messages
+   for select
+   to authenticated
+   using (
+     realtime.topic() = 'sync:' || auth.uid()::text
+   );
+
+   create policy "Users can send to their own sync broadcasts"
+   on realtime.messages
+   for insert
+   to authenticated
+   with check (
+     realtime.topic() = 'sync:' || auth.uid()::text
+   );
+   ```
+
+6. **(Optional) Enable Row-level security (RLS):**
    Allow users to only create, read, update, and delete their own items.
 
    ```sql
@@ -125,8 +181,15 @@ Check out [the example database](test/utils/test_database.dart) for a complete c
     final syncManager = SyncManager(
       localDatabase: localDatabase,
       supabaseClient: supabaseClient,
+      realtimeMode: RealtimeMode.broadcast, // ✅ Recommended (default)
     );
     ```
+
+    > 💡 **Note:** The `realtimeMode` parameter controls how real-time updates are received:
+    > - `RealtimeMode.broadcast` (default, recommended) - Uses database triggers
+    > - `RealtimeMode.postgresChanges` (deprecated) - Legacy Postgres replication
+    >
+    > See [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md) for details on both modes.
 
 2.  **Register syncables:**
 

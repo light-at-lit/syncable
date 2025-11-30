@@ -49,6 +49,12 @@ class SyncManager<T extends SyncableDatabase> {
   /// in combination with [lastTimeOtherDeviceWasActive] to determine whether
   /// other devices are currently active or not. A real-time subscription to
   /// the backend is only created if other devices are considered active.
+  ///
+  /// The [realtimeMode] parameter specifies which realtime sync method to use:
+  /// - [RealtimeMode.broadcast] (recommended): Uses database triggers with
+  ///   realtime.send(). Requires trigger setup but works reliably with RLS.
+  /// - [RealtimeMode.postgresChanges] (deprecated): Legacy method using
+  ///   Postgres replication. May not work well with RLS policies.
   SyncManager({
     required T localDatabase,
     required SupabaseClient supabaseClient,
@@ -56,12 +62,14 @@ class SyncManager<T extends SyncableDatabase> {
     int maxRows = 1000,
     SyncTimestampStorage? syncTimestampStorage,
     Duration otherDevicesConsideredInactiveAfter = const Duration(minutes: 2),
+    RealtimeMode realtimeMode = RealtimeMode.broadcast,
   }) : _localDb = localDatabase,
        _supabaseClient = supabaseClient,
        _syncInterval = syncInterval,
        _maxRows = maxRows,
        _syncTimestampStorage = syncTimestampStorage,
        _devicesConsideredInactiveAfter = otherDevicesConsideredInactiveAfter,
+       _realtimeMode = realtimeMode,
        assert(
          syncInterval.inMilliseconds > 0,
          'Sync interval must be positive',
@@ -75,6 +83,7 @@ class SyncManager<T extends SyncableDatabase> {
   final Duration _syncInterval;
   final int _maxRows;
   final Duration _devicesConsideredInactiveAfter;
+  final RealtimeMode _realtimeMode;
 
   /// This is what gets set when [enableSync] gets called. Internally, whether
   /// the syncing is enabled or not is determined by [_syncingEnabled].
@@ -302,7 +311,7 @@ class SyncManager<T extends SyncableDatabase> {
 
   Future _onDependenciesChanged(String reason) async {
     _maybeSubscribeToLocalChanges();
-    _maybeSubscribeToBackendChanges();
+    await _maybeSubscribeToBackendChanges();
 
     await _syncTables(reason);
   }
@@ -355,7 +364,7 @@ class SyncManager<T extends SyncableDatabase> {
     }
   }
 
-  void _maybeSubscribeToBackendChanges() {
+  Future<void> _maybeSubscribeToBackendChanges() async {
     final otherDevicesActive = _otherDevicesActive();
 
     if (!_syncingEnabled || !otherDevicesActive) {
@@ -384,6 +393,41 @@ class SyncManager<T extends SyncableDatabase> {
     if (_backendSubscription != null) {
       return;
     }
+
+    // Choose subscription method based on realtime mode
+    switch (_realtimeMode) {
+      case RealtimeMode.broadcast:
+        await _subscribeUsingBroadcast();
+        break;
+      case RealtimeMode.postgresChanges:
+        _subscribeUsingPostgresChanges();
+        break;
+    }
+  }
+
+  /// Subscribe to backend changes using Postgres Changes (legacy method).
+  ///
+  /// This method uses Supabase's native Postgres replication feature to
+  /// receive real-time updates. It's the original sync method but has
+  /// known limitations with RLS policies in multi-user scenarios.
+  ///
+  /// **Deprecation Notice:**
+  /// This method is deprecated and maintained only for backwards compatibility.
+  /// New projects should use [_subscribeUsingBroadcast] instead.
+  ///
+  /// **Known Issues:**
+  /// - May not work reliably with RLS policies
+  /// - Can miss events in high-traffic scenarios
+  /// - Limited control over what data is sent
+  ///
+  /// See MIGRATION_GUIDE.md for migration instructions.
+  void _subscribeUsingPostgresChanges() {
+    _logger.warning(
+      '⚠️  Using Postgres Changes for realtime sync. This mode is DEPRECATED.\n'
+      '   Postgres Changes may not work reliably with RLS policies.\n'
+      '   Consider migrating to RealtimeMode.broadcast for better reliability.\n'
+      '   See MIGRATION_GUIDE.md for migration instructions.',
+    );
 
     _backendSubscription = _supabaseClient.channel('backend_changes');
 
@@ -415,7 +459,103 @@ class SyncManager<T extends SyncableDatabase> {
       }
     });
 
-    _logger.info('Subscribed to backend changes');
+    _logger.info(
+      'Subscribed to backend changes via Postgres Changes (deprecated)',
+    );
+  }
+
+  /// Subscribe to backend changes using Broadcast mode (recommended).
+  ///
+  /// This method uses Supabase Realtime Broadcast with database triggers to
+  /// receive updates. It's the recommended approach for production applications
+  /// as it works reliably with RLS policies and provides better control over
+  /// what data is synchronized.
+  ///
+  /// **Requirements:**
+  /// - Database triggers must be set up to call realtime.send()
+  /// - Triggers should broadcast to 'sync:$userId' channel
+  /// - Event naming: 'OPERATION:table_name' (e.g., 'INSERT:user_profiles')
+  /// - RLS policies on realtime.messages table for authorization
+  ///
+  /// **Architecture:**
+  /// 1. Database trigger calls realtime.send() when rows change
+  /// 2. Trigger broadcasts to 'sync:$userId' channel with event 'OPERATION:table_name'
+  /// 3. Client subscribes to 'sync:$userId' channel
+  /// 4. Client listens for table-specific events (e.g., 'INSERT:items', 'UPDATE:items')
+  /// 5. Broadcast payload contains the full row data in nested 'payload' field
+  ///
+  /// **Benefits:**
+  /// - Works reliably with RLS policies
+  /// - Scales better for multi-user scenarios
+  /// - Explicit control over what data is broadcast
+  /// - Prevents duplicate events via table-specific event names
+  ///
+  /// See README.md and MIGRATION_GUIDE.md for complete setup instructions.
+  Future<void> _subscribeUsingBroadcast() async {
+    _logger.info('Creating backend subscription for user: $_userId');
+
+    final channelName = 'sync:$_userId';
+    _logger.info('Channel name: $channelName');
+    _backendSubscription = _supabaseClient.channel(
+      channelName,
+      opts: const RealtimeChannelConfig(private: true),
+    );
+
+    for (final syncable in _syncables) {
+      final tableName = _backendTables[syncable]!;
+      _logger.info('Setting up broadcast listener for table: $tableName');
+
+      // Listen for INSERT events
+      _backendSubscription?.onBroadcast(
+        event: 'INSERT:$tableName',
+        callback: (payload) {
+          if (_disposed) return;
+
+          _logger.info('🔥 Broadcast INSERT received for $tableName');
+
+          // Extract the actual data from the nested payload structure
+          final data = payload['payload'] as Map<String, dynamic>?;
+          if (data != null && data.isNotEmpty) {
+            final item = _fromJsons[syncable]!(data);
+            _inQueues[syncable]!.add(item);
+            _logger.info(
+              '✅ Added INSERT item to inQueue, queue size: ${_inQueues[syncable]!.length}',
+            );
+          }
+        },
+      );
+
+      // Listen for UPDATE events
+      _backendSubscription?.onBroadcast(
+        event: 'UPDATE:$tableName',
+        callback: (payload) {
+          if (_disposed) return;
+
+          _logger.info('🔥 Broadcast UPDATE received for $tableName');
+
+          // Extract the actual data from the nested payload structure
+          final data = payload['payload'] as Map<String, dynamic>?;
+          if (data != null && data.isNotEmpty) {
+            final item = _fromJsons[syncable]!(data);
+            _inQueues[syncable]!.add(item);
+            _logger.info(
+              '✅ Added UPDATE item to inQueue, queue size: ${_inQueues[syncable]!.length}',
+            );
+          }
+        },
+      );
+    }
+
+    _backendSubscription?.subscribe((status, error) {
+      _logger.info('Subscription status changed: $status');
+      if (error != null) {
+        // coverage:ignore-start
+        _logger.severe('Backend subscription error: $error');
+        // coverage:ignore-end
+      }
+    });
+
+    _logger.info('Subscribed to backend changes via Broadcast (recommended)');
   }
 
   /// Syncs all tables registered with the sync manager.
@@ -724,6 +864,30 @@ class SyncManager<T extends SyncableDatabase> {
     return DateTime.now().difference(lastTimeOtherDeviceWasActive!) <
         _devicesConsideredInactiveAfter;
   }
+}
+
+/// Realtime synchronization mode for receiving backend updates.
+///
+/// - [broadcast]: Uses Supabase Realtime Broadcast with database triggers.
+///   Recommended for production. Requires trigger setup but works reliably
+///   with RLS policies. See MIGRATION_GUIDE.md for setup instructions.
+///
+/// - [postgresChanges]: Uses Supabase Postgres Changes (legacy method).
+///   Deprecated. May not work reliably with RLS in multi-user scenarios.
+///   Kept for backwards compatibility.
+enum RealtimeMode {
+  /// Broadcast mode using database triggers (recommended).
+  ///
+  /// Requires database triggers that call realtime.send() to broadcast changes.
+  /// Works reliably with RLS policies and scales well for multi-user apps.
+  broadcast,
+
+  /// Postgres Changes mode (legacy, deprecated).
+  ///
+  /// Uses native Postgres replication. May experience issues with RLS policies.
+  /// Consider migrating to [broadcast] mode for better reliability.
+  @Deprecated('Use RealtimeMode.broadcast instead. See MIGRATION_GUIDE.md')
+  postgresChanges,
 }
 
 typedef CompanionConstructor =
